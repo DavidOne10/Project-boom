@@ -12,9 +12,13 @@ TIMEZONE = pytz.timezone("Europe/Rome")
 STATE_FILE = "mib_state.json"
 MIB_OFFSET = +60  # Differenza fissa per Plus500
 
-SL_ATR_MULT = 1.2
-TP_ATR_MULT = 3.0
-TOLERANCE_ATR_MULT = 0.3
+# Parametri operativi e Money Management (15m)
+SPIKE_LOOKBACK = 3        # Ultime 3 candele chiuse (inclusa candela di segnale)
+SL_BUFFER_PTS = 10.0      # Buffer minimo in punti oltre la spike
+SL_ATR_BUFFER_MULT = 0.2  # Buffer adattivo minimo in quota ATR
+TP_ATR_MULT = 3.0         # Estensione target base su ATR(14)
+MIN_RR = 1.25             # Rapporto Rischio/Rendimento minimo richiesto (1:1.25)
+TOLERANCE_ATR_MULT = 0.3  # Tolleranza massima ingresso su ATR
 
 
 def send_telegram(message):
@@ -64,16 +68,57 @@ def save_state(signal):
         print(f"Errore salvataggio stato MIB: {e}")
 
 
-def calc_levels(price, atr, y_high, y_low):
-    sl_long = price - (SL_ATR_MULT * atr)
-    tp_long_atr = price + (TP_ATR_MULT * atr)
-    tp_long = min(tp_long_atr, y_high) if (pd.notna(y_high) and y_high > price) else tp_long_atr
+def calc_trade_levels(direction, entry_price, atr_val, df_closed, y_high, y_low):
+    """
+    Calcola SL su spike recenti + buffer adattivo e TP coerente con MIN_RR.
+    Restituisce (sl, tp, rr_effettivo, reject_reason).
+    """
+    window = df_closed.iloc[-SPIKE_LOOKBACK:]
+    adaptive_buffer = max(SL_BUFFER_PTS, SL_ATR_BUFFER_MULT * atr_val)
 
-    sl_short = price + (SL_ATR_MULT * atr)
-    tp_short_atr = price - (TP_ATR_MULT * atr)
-    tp_short = max(tp_short_atr, y_low) if (pd.notna(y_low) and y_low < price) else tp_short_atr
+    if direction == "LONG":
+        spike_low = float(window['Low'].min())
+        sl = spike_low - adaptive_buffer
+        if sl >= entry_price:
+            return None, None, None, f"SL ({sl:.2f}) >= Entry ({entry_price:.2f})"
 
-    return sl_long, tp_long, sl_short, tp_short
+        risk = entry_price - sl
+        tp_atr = entry_price + (TP_ATR_MULT * atr_val)
+        tp = tp_atr
+
+        if pd.notna(y_high) and y_high > entry_price and y_high < tp_atr:
+            if (y_high - entry_price) >= (MIN_RR * risk):
+                tp = float(y_high)
+
+        reward = tp - entry_price
+        rr = reward / risk if risk > 0 else 0.0
+        if rr < MIN_RR:
+            return None, None, None, f"R:R insufficiente (1:{rr:.2f} < 1:{MIN_RR:.2f} | Risk: {risk:.1f} pt, Reward: {reward:.1f} pt)"
+
+        return sl, tp, rr, None
+
+    elif direction == "SHORT":
+        spike_high = float(window['High'].max())
+        sl = spike_high + adaptive_buffer
+        if sl <= entry_price:
+            return None, None, None, f"SL ({sl:.2f}) <= Entry ({entry_price:.2f})"
+
+        risk = sl - entry_price
+        tp_atr = entry_price - (TP_ATR_MULT * atr_val)
+        tp = tp_atr
+
+        if pd.notna(y_low) and y_low < entry_price and y_low > tp_atr:
+            if (entry_price - y_low) >= (MIN_RR * risk):
+                tp = float(y_low)
+
+        reward = entry_price - tp
+        rr = reward / risk if risk > 0 else 0.0
+        if rr < MIN_RR:
+            return None, None, None, f"R:R insufficiente (1:{rr:.2f} < 1:{MIN_RR:.2f} | Risk: {risk:.1f} pt, Reward: {reward:.1f} pt)"
+
+        return sl, tp, rr, None
+
+    return None, None, None, "Direzione non valida"
 
 
 def run_mib_check():
@@ -155,29 +200,27 @@ def run_mib_check():
         rsi_val = float(last['RSI'])
         atr_val = float(last['ATR'])
 
-        sl_long, tp_long, sl_short, tp_short = calc_levels(current_price, atr_val, y_high, y_low)
+        sl_l, tp_l, rr_l, reason_l = calc_trade_levels("LONG", current_price, atr_val, df_closed, y_high, y_low)
+        sl_s, tp_s, rr_s, reason_s = calc_trade_levels("SHORT", current_price, atr_val, df_closed, y_high, y_low)
 
-        print(f"📊 MIB Spot: {current_price:.2f} | EMA9: {last['EMA_9']:.2f} | EMA21: {last['EMA_21']:.2f} | RSI: {rsi_val:.1f}")
-        print(f"🎯 Livelli in attesa -> LONG [SL: {sl_long:.2f} | TP: {tp_long:.2f}] | SHORT [SL: {sl_short:.2f} | TP: {tp_short:.2f}]")
+        long_log = f"SL: {sl_l:.2f} | TP: {tp_l:.2f} (1:{rr_l:.2f})" if sl_l is not None else f"SCARTATO ({reason_l})"
+        short_log = f"SL: {sl_s:.2f} | TP: {tp_s:.2f} (1:{rr_s:.2f})" if sl_s is not None else f"SCARTATO ({reason_s})"
+
+        print(f"📊 MIB Spot: {current_price:.2f} | EMA9: {last['EMA_9']:.2f} | EMA21: {last['EMA_21']:.2f} | RSI: {rsi_val:.1f} | ATR: {atr_val:.1f}")
+        print(f"🎯 Livelli in attesa -> LONG [{long_log}] | SHORT [{short_log}]")
 
         # --- ANALISI SEGNALI (Incrocio + Trend Following Avanzato con Pullback e Slope) ---
-        signal = None
+        candidate_signal = None
         tipo_segnale = "INCROCIO"
-        stop_loss = None
-        take_profit = None
 
         ema9_slope = float(last['EMA_9'] - df_closed.iloc[-2]['EMA_9'])
 
         # 1. Controllo INCROCIO INIZIALE
         if prev['EMA_9'] <= prev['EMA_21'] and last['EMA_9'] > last['EMA_21'] and rsi_val > 50:
-            signal = "LONG"
-            stop_loss = sl_long
-            take_profit = tp_long
+            candidate_signal = "LONG"
 
         elif prev['EMA_9'] >= prev['EMA_21'] and last['EMA_9'] < last['EMA_21'] and rsi_val < 50:
-            signal = "SHORT"
-            stop_loss = sl_short
-            take_profit = tp_short
+            candidate_signal = "SHORT"
 
         else:
             # 2. CONTINUAZIONE DI TREND (Trend Following Avanzato sui Pullback)
@@ -186,20 +229,31 @@ def run_mib_check():
                 rompe_massimo = last['Close'] > df_closed.iloc[-2]['High']
 
                 if tocca_ema and rompe_massimo and rsi_val > 50:
-                    signal = "LONG"
+                    candidate_signal = "LONG"
                     tipo_segnale = "CONTINUAZIONE (Pullback Pro)"
-                    stop_loss = sl_long
-                    take_profit = tp_long
 
             elif last['EMA_9'] < last['EMA_21'] and ema9_slope < 0:
                 tocca_ema = (df_closed.iloc[-3]['High'] >= df_closed.iloc[-3]['EMA_9']) or (df_closed.iloc[-2]['High'] >= df_closed.iloc[-2]['EMA_9'])
                 rompe_minimo = last['Close'] < df_closed.iloc[-2]['Low']
 
                 if tocca_ema and rompe_minimo and rsi_val < 50:
-                    signal = "SHORT"
+                    candidate_signal = "SHORT"
                     tipo_segnale = "CONTINUAZIONE (Pullback Pro)"
-                    stop_loss = sl_short
-                    take_profit = tp_short
+
+        signal = None
+        stop_loss = None
+        take_profit = None
+        rr_val = None
+
+        if candidate_signal:
+            sl_c, tp_c, rr_c, reject_reason = calc_trade_levels(candidate_signal, current_price, atr_val, df_closed, y_high, y_low)
+            if sl_c is not None and tp_c is not None:
+                signal = candidate_signal
+                stop_loss = sl_c
+                take_profit = tp_c
+                rr_val = rr_c
+            else:
+                print(f"⛔ Segnale {candidate_signal} ({tipo_segnale}) SCARTATO: {reject_reason}")
 
         last_sent_signal = get_last_state()
 
@@ -211,7 +265,10 @@ def run_mib_check():
                 sl_operativo = stop_loss + MIB_OFFSET
                 tp_operativo = take_profit + MIB_OFFSET
 
-                tolleranza = TOLERANCE_ATR_MULT * atr_val
+                # Tolleranza coerente anche con la distanza effettiva dello SL
+                risk_pts = abs(current_price - stop_loss)
+                tolleranza = min(TOLERANCE_ATR_MULT * atr_val, 0.5 * risk_pts)
+
                 if signal == "LONG":
                     limite_ingresso = (current_price + tolleranza) + MIB_OFFSET
                     regola_tolleranza = f"• **Max Ingresso Consentito**: `{limite_ingresso:.2f}`"
@@ -226,7 +283,8 @@ def run_mib_check():
                     f"• **Trigger (Ingresso)**: `{p_operativo:.2f}`\n"
                     f"{regola_tolleranza}\n"
                     f"• **Stop Loss (SL)**: `{sl_operativo:.2f}`\n"
-                    f"• **Take Profit (TP)**: `{tp_operativo:.2f}`\n\n"
+                    f"• **Take Profit (TP)**: `{tp_operativo:.2f}`\n"
+                    f"• **R:R Stimato**: `1:{rr_val:.2f}`\n\n"
                     f"📊 *Metriche e Contesto:*\n"
                     f"• EMA 9/21: `{last['EMA_9']:.2f}` / `{last['EMA_21']:.2f}`\n"
                     f"• RSI: `{rsi_val:.1f}` | ATR: `{atr_val:.1f} pt`\n"
@@ -242,7 +300,7 @@ def run_mib_check():
             else:
                 print(f"ℹ️ Segnale {signal} già registrato oggi.")
         else:
-            print(f"MIB: Nessun nuovo segnale o pullback Pro rilevato (Ultimo stato: {last_sent_signal})")
+            print(f"MIB: Nessun nuovo segnale valido rilevato (Ultimo stato: {last_sent_signal})")
 
     except Exception as e:
         print(f"❌ Errore esecuzione mib_checker: {e}")
