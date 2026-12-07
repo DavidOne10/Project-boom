@@ -10,7 +10,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BO
 CHAT_ID = os.environ.get("CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
 TIMEZONE = pytz.timezone("Europe/Rome")
 STATE_FILE = "mib_state.json"
-MIB_OFFSET = +55  # Differenza fissa per Plus500
+MIB_OFFSET = +45  # Differenza fissa per Plus500
 
 # Parametri operativi e Money Management (15m)
 SPIKE_LOOKBACK = 3        # Ultime 3 candele chiuse (inclusa candela di segnale)
@@ -19,11 +19,6 @@ SL_ATR_BUFFER_MULT = 0.2  # Buffer adattivo minimo in quota ATR
 TP_ATR_MULT = 3.0         # Estensione target base su ATR(14)
 MIN_RR = 1.25             # Rapporto Rischio/Rendimento minimo richiesto (1:1.25)
 TOLERANCE_ATR_MULT = 0.3  # Tolleranza massima ingresso su ATR
-
-# Parametri filtro contesto MA(100)
-MA100_PERIOD = 100
-MA100_SLOPE_LOOKBACK = 4  # Barre a 15m per valutare inclinazione MA(100)
-MA100_TEST_LOOKBACK = 4   # Barre precedenti per rilevare test/respinta su MA(100)
 
 
 def send_telegram(message):
@@ -126,46 +121,6 @@ def calc_trade_levels(direction, entry_price, atr_val, df_closed, y_high, y_low)
     return None, None, None, "Direzione non valida"
 
 
-def check_ma100_context(direction, tipo_segnale, current_price, atr_val, df_closed):
-    """
-    Verifica pendenza della MA(100) ed eventuali test/respinte recenti.
-    Restituisce (is_valid, reason).
-    """
-    if 'MA_100' not in df_closed.columns or pd.isna(df_closed['MA_100'].iloc[-1]):
-        return True, None
-
-    if len(df_closed) <= MA100_SLOPE_LOOKBACK or pd.isna(df_closed['MA_100'].iloc[-MA100_SLOPE_LOOKBACK]):
-        return True, None
-
-    ma100_now = float(df_closed['MA_100'].iloc[-1])
-    ma100_prev = float(df_closed['MA_100'].iloc[-MA100_SLOPE_LOOKBACK])
-    ma100_slope = ma100_now - ma100_prev
-
-    recent_bars = df_closed.iloc[-(MA100_TEST_LOOKBACK + 1):-1]
-    tested_ma100 = False
-    if not recent_bars.empty and pd.notna(recent_bars['MA_100']).all():
-        touch_zone = 0.25 * atr_val
-        touched_from_below = (recent_bars['High'] >= (recent_bars['MA_100'] - touch_zone)).any() and (recent_bars['Close'] < recent_bars['MA_100']).any()
-        touched_from_above = (recent_bars['Low'] <= (recent_bars['MA_100'] + touch_zone)).any() and (recent_bars['Close'] > recent_bars['MA_100']).any()
-        tested_ma100 = touched_from_below or touched_from_above
-
-    if direction == "LONG":
-        if ma100_slope <= 0:
-            return False, f"MA100 inclinata al ribasso ({ma100_slope:+.2f} pt su {MA100_SLOPE_LOOKBACK} barre)"
-        if tipo_segnale == "CONTINUAZIONE (Pullback Pro)" and tested_ma100 and current_price <= ma100_now:
-            return False, f"MA100 ({ma100_now:.2f}) già testata e prezzo ancora sotto"
-        return True, None
-
-    elif direction == "SHORT":
-        if ma100_slope >= 0:
-            return False, f"MA100 inclinata al rialzo ({ma100_slope:+.2f} pt su {MA100_SLOPE_LOOKBACK} barre)"
-        if tipo_segnale == "CONTINUAZIONE (Pullback Pro)" and tested_ma100 and current_price >= ma100_now:
-            return False, f"MA100 ({ma100_now:.2f}) già testata e prezzo ancora sopra"
-        return True, None
-
-    return True, None
-
-
 def run_mib_check():
     now = datetime.now(TIMEZONE)
     if now.weekday() >= 5:
@@ -224,7 +179,6 @@ def run_mib_check():
 
         df_closed['EMA_9'] = df_closed['Close'].ewm(span=9, adjust=False).mean()
         df_closed['EMA_21'] = df_closed['Close'].ewm(span=21, adjust=False).mean()
-        df_closed['MA_100'] = df_closed['Close'].rolling(window=MA100_PERIOD).mean()
 
         delta = df_closed['Close'].diff()
         gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
@@ -246,20 +200,13 @@ def run_mib_check():
         rsi_val = float(last['RSI'])
         atr_val = float(last['ATR'])
 
-        ma100_info = "N/D"
-        if pd.notna(last['MA_100']) and len(df_closed) > MA100_SLOPE_LOOKBACK and pd.notna(df_closed['MA_100'].iloc[-MA100_SLOPE_LOOKBACK]):
-            ma100_now = float(last['MA_100'])
-            ma100_slope = ma100_now - float(df_closed['MA_100'].iloc[-MA100_SLOPE_LOOKBACK])
-            arrow = "↗️" if ma100_slope > 0 else ("↘️" if ma100_slope < 0 else "➡️")
-            ma100_info = f"{ma100_now:.2f} ({arrow} {ma100_slope:+.1f})"
-
         sl_l, tp_l, rr_l, reason_l = calc_trade_levels("LONG", current_price, atr_val, df_closed, y_high, y_low)
         sl_s, tp_s, rr_s, reason_s = calc_trade_levels("SHORT", current_price, atr_val, df_closed, y_high, y_low)
 
         long_log = f"SL: {sl_l:.2f} | TP: {tp_l:.2f} (1:{rr_l:.2f})" if sl_l is not None else f"SCARTATO ({reason_l})"
         short_log = f"SL: {sl_s:.2f} | TP: {tp_s:.2f} (1:{rr_s:.2f})" if sl_s is not None else f"SCARTATO ({reason_s})"
 
-        print(f"📊 MIB Spot: {current_price:.2f} | EMA9: {last['EMA_9']:.2f} | EMA21: {last['EMA_21']:.2f} | MA100: {ma100_info} | RSI: {rsi_val:.1f} | ATR: {atr_val:.1f}")
+        print(f"📊 MIB Spot: {current_price:.2f} | EMA9: {last['EMA_9']:.2f} | EMA21: {last['EMA_21']:.2f} | RSI: {rsi_val:.1f} | ATR: {atr_val:.1f}")
         print(f"🎯 Livelli in attesa -> LONG [{long_log}] | SHORT [{short_log}]")
 
         # --- ANALISI SEGNALI (Incrocio + Trend Following Avanzato con Pullback e Slope) ---
@@ -299,18 +246,14 @@ def run_mib_check():
         rr_val = None
 
         if candidate_signal:
-            ma100_ok, ma100_reason = check_ma100_context(candidate_signal, tipo_segnale, current_price, atr_val, df_closed)
-            if not ma100_ok:
-                print(f"⛔ Segnale {candidate_signal} ({tipo_segnale}) SCARTATO da filtro MA100: {ma100_reason}")
+            sl_c, tp_c, rr_c, reject_reason = calc_trade_levels(candidate_signal, current_price, atr_val, df_closed, y_high, y_low)
+            if sl_c is not None and tp_c is not None:
+                signal = candidate_signal
+                stop_loss = sl_c
+                take_profit = tp_c
+                rr_val = rr_c
             else:
-                sl_c, tp_c, rr_c, reject_reason = calc_trade_levels(candidate_signal, current_price, atr_val, df_closed, y_high, y_low)
-                if sl_c is not None and tp_c is not None:
-                    signal = candidate_signal
-                    stop_loss = sl_c
-                    take_profit = tp_c
-                    rr_val = rr_c
-                else:
-                    print(f"⛔ Segnale {candidate_signal} ({tipo_segnale}) SCARTATO: {reject_reason}")
+                print(f"⛔ Segnale {candidate_signal} ({tipo_segnale}) SCARTATO: {reject_reason}")
 
         last_sent_signal = get_last_state()
 
@@ -322,6 +265,7 @@ def run_mib_check():
                 sl_operativo = stop_loss + MIB_OFFSET
                 tp_operativo = take_profit + MIB_OFFSET
 
+                # Tolleranza coerente anche con la distanza effettiva dello SL
                 risk_pts = abs(current_price - stop_loss)
                 tolleranza = min(TOLERANCE_ATR_MULT * atr_val, 0.5 * risk_pts)
 
@@ -343,7 +287,6 @@ def run_mib_check():
                     f"• **R:R Stimato**: `1:{rr_val:.2f}`\n\n"
                     f"📊 *Metriche e Contesto:*\n"
                     f"• EMA 9/21: `{last['EMA_9']:.2f}` / `{last['EMA_21']:.2f}`\n"
-                    f"• MA 100: `{ma100_info}`\n"
                     f"• RSI: `{rsi_val:.1f}` | ATR: `{atr_val:.1f} pt`\n"
                     f"• Range Ieri (Daily): `{y_range:.1f} pt`\n"
                     f"• Orario candela: `{timestamp_candela}`"
