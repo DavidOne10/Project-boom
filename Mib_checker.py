@@ -10,7 +10,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BO
 CHAT_ID = os.environ.get("CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
 TIMEZONE = pytz.timezone("Europe/Rome")
 STATE_FILE = "mib_state.json"
-MIB_OFFSET = +50  # Differenza fissa per Plus500
+MIB_OFFSET = +20  # Differenza fissa per Plus500
 
 # Parametri operativi e Money Management (15m)
 SPIKE_LOOKBACK = 3        # Ultime 3 candele chiuse (inclusa candela di segnale)
