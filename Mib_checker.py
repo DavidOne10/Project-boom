@@ -10,7 +10,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BO
 CHAT_ID = os.environ.get("CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
 TIMEZONE = pytz.timezone("Europe/Rome")
 STATE_FILE = "mib_state.json"
-MIB_OFFSET = +20  # Differenza fissa per Plus500
+MIB_OFFSET = -523  # Differenza fissa per Plus500
 
 # Parametri operativi e Money Management (15m)
 SPIKE_LOOKBACK = 3        # Ultime 3 candele chiuse (inclusa candela di segnale)
@@ -24,6 +24,11 @@ TOLERANCE_ATR_MULT = 0.3  # Tolleranza massima ingresso su ATR
 MA100_PERIOD = 100
 MA100_SLOPE_LOOKBACK = 4  # Barre a 15m per valutare inclinazione MA(100)
 MA100_TEST_LOOKBACK = 4   # Barre precedenti per rilevare test/respinta su MA(100)
+
+# Parametri anti-eccesso e anti-doppio segnale sulle CONTINUAZIONI
+MAX_RSI_CONT_LONG = 66.0        # Tetto massimo RSI per continuazione LONG
+MIN_RSI_CONT_SHORT = 34.0       # Soglia minima RSI per continuazione SHORT
+COOLDOWN_BARS_SAME_DIR = 2    # Candele a 15m di attesa prima di ripetere continuazione stessa dir.
 
 
 def send_telegram(message):
@@ -44,7 +49,7 @@ def send_telegram(message):
         return False
 
 
-def get_last_state():
+def _load_state_data():
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r") as f:
@@ -52,22 +57,61 @@ def get_last_state():
                 saved_date = data.get("date")
                 today_str = datetime.now(TIMEZONE).strftime('%Y-%m-%d')
                 if saved_date != today_str:
-                    print("🔄 Nuovo giorno rilevato: reset dello stato precedente.")
                     return None
-                return data.get("signal")
+                return data
         except Exception:
             pass
     return None
 
 
-def save_state(signal):
+def get_last_state():
+    data = _load_state_data()
+    if data is None:
+        if os.path.exists(STATE_FILE):
+            print("🔄 Nuovo giorno rilevato: reset dello stato precedente.")
+        return None
+    return data.get("signal")
+
+
+def get_last_continuation_info():
+    data = _load_state_data()
+    if not data:
+        return None, None
+    cont_dir = data.get("last_cont_signal")
+    cont_candle_iso = data.get("last_cont_candle")
+    if not cont_dir or not cont_candle_iso:
+        return None, None
+    try:
+        cont_dt = datetime.fromisoformat(cont_candle_iso)
+        if cont_dt.tzinfo is None:
+            cont_dt = TIMEZONE.localize(cont_dt)
+        else:
+            cont_dt = cont_dt.astimezone(TIMEZONE)
+        return cont_dir, cont_dt
+    except Exception:
+        return None, None
+
+
+def save_state(signal, tipo_segnale=None, candle_dt=None):
     try:
         today_str = datetime.now(TIMEZONE).strftime('%Y-%m-%d')
+        existing = _load_state_data() or {}
+
+        last_cont_signal = existing.get("last_cont_signal")
+        last_cont_candle = existing.get("last_cont_candle")
+
+        if tipo_segnale == "CONTINUAZIONE (Pullback Pro)":
+            last_cont_signal = signal
+            if candle_dt is not None:
+                last_cont_candle = candle_dt.astimezone(TIMEZONE).isoformat()
+
         with open(STATE_FILE, "w") as f:
             json.dump({
                 "signal": signal,
                 "date": today_str,
-                "updated_at": datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M:%S')
+                "updated_at": datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M:%S'),
+                "last_cont_signal": last_cont_signal,
+                "last_cont_candle": last_cont_candle
             }, f)
     except Exception as e:
         print(f"Errore salvataggio stato MIB: {e}")
@@ -242,6 +286,7 @@ def run_mib_check():
         prev = df_closed.iloc[-2]
 
         current_price = float(last['Close'])
+        last_candle_dt = df_closed.index[-1].to_pydatetime()
         timestamp_candela = df_closed.index[-1].strftime('%H:%M - %d/%m/%Y')
         rsi_val = float(last['RSI'])
         atr_val = float(last['ATR'])
@@ -265,6 +310,7 @@ def run_mib_check():
         # --- ANALISI SEGNALI (Incrocio + Trend Following Avanzato con Pullback e Slope) ---
         candidate_signal = None
         tipo_segnale = "INCROCIO"
+        cont_blocked_reason = None
 
         ema9_slope = float(last['EMA_9'] - df_closed.iloc[-2]['EMA_9'])
 
@@ -282,16 +328,37 @@ def run_mib_check():
                 rompe_massimo = last['Close'] > df_closed.iloc[-2]['High']
 
                 if tocca_ema and rompe_massimo and rsi_val > 50:
-                    candidate_signal = "LONG"
-                    tipo_segnale = "CONTINUAZIONE (Pullback Pro)"
+                    if rsi_val > MAX_RSI_CONT_LONG:
+                        cont_blocked_reason = f"RSI troppo tirato per continuazione LONG ({rsi_val:.1f} > {MAX_RSI_CONT_LONG:.1f})"
+                    else:
+                        candidate_signal = "LONG"
+                        tipo_segnale = "CONTINUAZIONE (Pullback Pro)"
 
             elif last['EMA_9'] < last['EMA_21'] and ema9_slope < 0:
                 tocca_ema = (df_closed.iloc[-3]['High'] >= df_closed.iloc[-3]['EMA_9']) or (df_closed.iloc[-2]['High'] >= df_closed.iloc[-2]['EMA_9'])
                 rompe_minimo = last['Close'] < df_closed.iloc[-2]['Low']
 
                 if tocca_ema and rompe_minimo and rsi_val < 50:
-                    candidate_signal = "SHORT"
-                    tipo_segnale = "CONTINUAZIONE (Pullback Pro)"
+                    if rsi_val < MIN_RSI_CONT_SHORT:
+                        cont_blocked_reason = f"RSI troppo tirato per continuazione SHORT ({rsi_val:.1f} < {MIN_RSI_CONT_SHORT:.1f})"
+                    else:
+                        candidate_signal = "SHORT"
+                        tipo_segnale = "CONTINUAZIONE (Pullback Pro)"
+
+        if cont_blocked_reason:
+            print(f"⛔ Continuazione bloccata: {cont_blocked_reason}")
+
+        # Controllo cooldown sulle continuazioni nella stessa direzione
+        if candidate_signal and tipo_segnale == "CONTINUAZIONE (Pullback Pro)":
+            last_cont_dir, last_cont_dt = get_last_continuation_info()
+            if last_cont_dir == candidate_signal and last_cont_dt is not None:
+                elapsed_bars = int((df_closed.index > last_cont_dt).sum())
+                if elapsed_bars < COOLDOWN_BARS_SAME_DIR:
+                    print(
+                        f"⛔ Segnale {candidate_signal} ({tipo_segnale}) SCARTATO da cooldown "
+                        f"({elapsed_bars}/{COOLDOWN_BARS_SAME_DIR} barre trascorse dall'ultima continuazione)"
+                    )
+                    candidate_signal = None
 
         signal = None
         stop_loss = None
@@ -350,7 +417,7 @@ def run_mib_check():
                 )
 
                 if send_telegram(message):
-                    save_state(signal)
+                    save_state(signal, tipo_segnale=tipo_segnale, candle_dt=last_candle_dt)
                     print(f"✅ Segnale MIB {signal} ({tipo_segnale}) inviato correttamente!")
                 else:
                     print(f"⚠️ Segnale MIB {signal} ({tipo_segnale}) NON inviato per problemi Telegram.")
