@@ -2,6 +2,7 @@ import os
 import json
 import requests
 import pandas as pd
+import numpy as np
 from datetime import datetime
 import pytz
 import yfinance as yf
@@ -29,6 +30,41 @@ MA100_TEST_LOOKBACK = 4   # Barre precedenti per rilevare test/respinta su MA(10
 MAX_RSI_CONT_LONG = 66.0        # Tetto massimo RSI per continuazione LONG
 MIN_RSI_CONT_SHORT = 34.0       # Soglia minima RSI per continuazione SHORT
 COOLDOWN_BARS_SAME_DIR = 2    # Candele a 15m di attesa prima di ripetere continuazione stessa dir.
+
+# ==============================================================================
+# CONFIGURAZIONE MODIFICABILE - SEGNALE MTF_15M_1H (TP SOLO SU ATR)
+# ==============================================================================
+MTF_15M_1H_CONFIG = {
+    "enabled": True,
+    "tipo_segnale": "MTF_15M_1H",
+    "cooldown_bars": 2,                   # Candele 15m di attesa dedicate a MTF_15M_1H
+    "min_hour_start": (10, 0),            # Nessun segnale prima delle 10:00
+
+    # Innesco 15m e guardia candela
+    "rsi_short_max": 50.0,
+    "rsi_long_min": 50.0,
+    "rsi_long_max": 68.0,
+    "block_short_on_green_candle": True,  # Evita SHORT su candela 15m verde (Close > Open)
+    "block_long_on_red_candle": True,     # Evita LONG su candela 15m rossa (Close < Open)
+
+    # Verifica 1h (anti-contro-trend e margine verso media 1h)
+    "use_h1_check": True,
+    "h1_ema_fast": 9,
+    "h1_ema_slow": 21,
+    "h1_ema_anchor": 100,                 # Riferimento area media 1h (es. ~49900)
+    "h1_rsi_short_max": 55.0,             # Su SHORT 15m, blocca se 1h è troppo rialzista
+    "h1_rsi_long_min": 45.0,              # Su LONG 15m, blocca se 1h è troppo ribassista
+    "check_h1_margin": True,              # Controlla margine disponibile verso media 1h
+    "min_h1_margin_vs_risk": 1.25,        # Margine verso ostacolo 1h / rischio SL
+
+    # TP basato SOLO su ATR (senza range di ieri) + controllo R:R
+    "tp_atr_mult": 1.50,                  # TP base = tp_atr_mult * ATR(14) 15m
+    "min_tp_atr_mult": 0.80,              # Minimo fattibile intraday in multipli di ATR
+    "max_tp_atr_mult": 1.80,              # Tetto intraday per evitare target esorbitanti
+
+    # Avvisi automatici su blocco guardrail
+    "notify_blocked_telegram": False,     # Metti True se vuoi anche l'avviso su Telegram oltre al log
+}
 
 
 def send_telegram(message):
@@ -92,6 +128,25 @@ def get_last_continuation_info():
         return None, None
 
 
+def get_last_mtf_info():
+    data = _load_state_data()
+    if not data:
+        return None, None
+    mtf_dir = data.get("last_mtf_signal")
+    mtf_candle_iso = data.get("last_mtf_candle")
+    if not mtf_dir or not mtf_candle_iso:
+        return None, None
+    try:
+        mtf_dt = datetime.fromisoformat(mtf_candle_iso)
+        if mtf_dt.tzinfo is None:
+            mtf_dt = TIMEZONE.localize(mtf_dt)
+        else:
+            mtf_dt = mtf_dt.astimezone(TIMEZONE)
+        return mtf_dir, mtf_dt
+    except Exception:
+        return None, None
+
+
 def save_state(signal, tipo_segnale=None, candle_dt=None):
     try:
         today_str = datetime.now(TIMEZONE).strftime('%Y-%m-%d')
@@ -99,11 +154,17 @@ def save_state(signal, tipo_segnale=None, candle_dt=None):
 
         last_cont_signal = existing.get("last_cont_signal")
         last_cont_candle = existing.get("last_cont_candle")
+        last_mtf_signal = existing.get("last_mtf_signal")
+        last_mtf_candle = existing.get("last_mtf_candle")
 
         if tipo_segnale == "CONTINUAZIONE (Pullback Pro)":
             last_cont_signal = signal
             if candle_dt is not None:
                 last_cont_candle = candle_dt.astimezone(TIMEZONE).isoformat()
+        elif tipo_segnale == MTF_15M_1H_CONFIG["tipo_segnale"]:
+            last_mtf_signal = signal
+            if candle_dt is not None:
+                last_mtf_candle = candle_dt.astimezone(TIMEZONE).isoformat()
 
         with open(STATE_FILE, "w") as f:
             json.dump({
@@ -111,10 +172,41 @@ def save_state(signal, tipo_segnale=None, candle_dt=None):
                 "date": today_str,
                 "updated_at": datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M:%S'),
                 "last_cont_signal": last_cont_signal,
-                "last_cont_candle": last_cont_candle
+                "last_cont_candle": last_cont_candle,
+                "last_mtf_signal": last_mtf_signal,
+                "last_mtf_candle": last_mtf_candle,
             }, f)
     except Exception as e:
         print(f"Errore salvataggio stato MIB: {e}")
+
+
+def _calc_rsi_series(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _build_h1_context(df_closed, cfg):
+    """Costruisce la vista 1h ricampionando df_closed (senza richieste extra a Yahoo)."""
+    if len(df_closed) < 20:
+        return None
+    h1 = df_closed.resample("1h").agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+    }).dropna(how="any")
+    if len(h1) < 2:
+        return None
+    h1["EMA_FAST"] = h1["Close"].ewm(span=cfg["h1_ema_fast"], adjust=False).mean()
+    h1["EMA_SLOW"] = h1["Close"].ewm(span=cfg["h1_ema_slow"], adjust=False).mean()
+    h1["EMA_ANCHOR"] = h1["Close"].ewm(span=cfg["h1_ema_anchor"], adjust=False).mean()
+    h1["RSI_14"] = _calc_rsi_series(h1["Close"], 14)
+    return h1
 
 
 def calc_trade_levels(direction, entry_price, atr_val, df_closed, y_high, y_low):
@@ -168,6 +260,129 @@ def calc_trade_levels(direction, entry_price, atr_val, df_closed, y_high, y_low)
         return sl, tp, rr, None
 
     return None, None, None, "Direzione non valida"
+
+
+def calc_mtf_atr_levels(direction, entry_price, atr_val, df_closed, h1_anchor_val, cfg):
+    """
+    Calcola SL su spike recenti + buffer adattivo e TP basato SOLO su ATR (senza range di ieri).
+    Restituisce (sl, tp, rr_effettivo, reject_reason).
+    """
+    window = df_closed.iloc[-SPIKE_LOOKBACK:]
+    adaptive_buffer = max(SL_BUFFER_PTS, SL_ATR_BUFFER_MULT * atr_val)
+    tp_mult = float(np.clip(cfg["tp_atr_mult"], cfg["min_tp_atr_mult"], cfg["max_tp_atr_mult"]))
+    tp_dist = tp_mult * atr_val
+
+    if direction == "SHORT":
+        spike_high = float(window['High'].max())
+        sl = spike_high + adaptive_buffer
+        if sl <= entry_price:
+            return None, None, None, f"SL ({sl:.2f}) <= Entry ({entry_price:.2f})"
+        risk = sl - entry_price
+        tp = entry_price - tp_dist
+
+        if cfg.get("use_h1_check") and cfg.get("check_h1_margin") and h1_anchor_val is not None and not pd.isna(h1_anchor_val):
+            room_to_anchor = entry_price - float(h1_anchor_val)
+            min_room = cfg["min_h1_margin_vs_risk"] * risk
+            if 0 < room_to_anchor < min_room:
+                return None, None, None, f"Poco margine verso media 1h ({room_to_anchor:.1f} pt < {min_room:.1f} pt richiesti)"
+
+        reward = entry_price - tp
+        rr = reward / risk if risk > 0 else 0.0
+        if rr < MIN_RR:
+            return None, None, None, f"R:R insufficiente (1:{rr:.2f} < 1:{MIN_RR:.2f} | Risk: {risk:.1f} pt, TP ATR: {reward:.1f} pt)"
+        return sl, tp, rr, None
+
+    elif direction == "LONG":
+        spike_low = float(window['Low'].min())
+        sl = spike_low - adaptive_buffer
+        if sl >= entry_price:
+            return None, None, None, f"SL ({sl:.2f}) >= Entry ({entry_price:.2f})"
+        risk = entry_price - sl
+        tp = entry_price + tp_dist
+
+        if cfg.get("use_h1_check") and cfg.get("check_h1_margin") and h1_anchor_val is not None and not pd.isna(h1_anchor_val):
+            room_to_anchor = float(h1_anchor_val) - entry_price
+            min_room = cfg["min_h1_margin_vs_risk"] * risk
+            if 0 < room_to_anchor < min_room:
+                return None, None, None, f"Poco margine verso media 1h ({room_to_anchor:.1f} pt < {min_room:.1f} pt richiesti)"
+
+        reward = tp - entry_price
+        rr = reward / risk if risk > 0 else 0.0
+        if rr < MIN_RR:
+            return None, None, None, f"R:R insufficiente (1:{rr:.2f} < 1:{MIN_RR:.2f} | Risk: {risk:.1f} pt, TP ATR: {reward:.1f} pt)"
+        return sl, tp, rr, None
+
+    return None, None, None, "Direzione non valida"
+
+
+def evaluate_mtf_15m_1h(df_closed, current_price, rsi_val, atr_val, last_candle_dt, cfg=MTF_15M_1H_CONFIG):
+    """
+    Valuta il segnale MTF_15M_1H (LONG / SHORT).
+    Ritorna (status, signal_dir, sl, tp, rr, reason) dove status è "SIGNAL", "BLOCKED" o "NONE".
+    """
+    if not cfg.get("enabled", True):
+        return "NONE", None, None, None, None, None
+
+    min_h, min_m = cfg["min_hour_start"]
+    if (last_candle_dt.hour, last_candle_dt.minute) < (min_h, min_m):
+        return "NONE", None, None, None, None, None
+
+    last = df_closed.iloc[-1]
+    e9_now = float(last['EMA_9'])
+    e21_now = float(last['EMA_21'])
+    e9_prev = float(df_closed.iloc[-2]['EMA_9'])
+    c_open = float(last['Open'])
+    c_close = float(last['Close'])
+
+    short_setup = (c_close < e9_now) and (c_close < e21_now) and (rsi_val < cfg["rsi_short_max"]) and (e9_now <= e21_now or e9_now < e9_prev)
+    long_setup = (c_close > e9_now) and (c_close > e21_now) and (cfg["rsi_long_min"] < rsi_val <= cfg["rsi_long_max"]) and (e9_now >= e21_now or e9_now > e9_prev)
+
+    if not short_setup and not long_setup:
+        return "NONE", None, None, None, None, None
+
+    direction = "SHORT" if short_setup else "LONG"
+
+    # Guardia candela 15m
+    if direction == "SHORT" and cfg["block_short_on_green_candle"] and c_close > c_open:
+        return "BLOCKED", direction, None, None, None, f"Guardrail candela: SHORT bloccato su candela 15m verde (O:{c_open:.2f} -> C:{c_close:.2f})"
+    if direction == "LONG" and cfg["block_long_on_red_candle"] and c_close < c_open:
+        return "BLOCKED", direction, None, None, None, f"Guardrail candela: LONG bloccato su candela 15m rossa (O:{c_open:.2f} -> C:{c_close:.2f})"
+
+    # Cooldown dedicato in mib_state.json
+    last_mtf_dir, last_mtf_dt = get_last_mtf_info()
+    if last_mtf_dir == direction and last_mtf_dt is not None:
+        elapsed = int((df_closed.index > last_mtf_dt).sum())
+        if elapsed < cfg["cooldown_bars"]:
+            return "NONE", None, None, None, None, f"Cooldown attivo ({elapsed}/{cfg['cooldown_bars']} barre)"
+
+    # Controllo 1h (non blocca se a favore; blocca se contro-trend netto)
+    h1_anchor_val = None
+    if cfg.get("use_h1_check", True):
+        h1_df = _build_h1_context(df_closed, cfg)
+        if h1_df is not None:
+            h1_last = h1_df.iloc[-1]
+            h1_rsi = float(h1_last["RSI_14"]) if pd.notna(h1_last["RSI_14"]) else None
+            h1_fast = float(h1_last["EMA_FAST"])
+            h1_slow = float(h1_last["EMA_SLOW"])
+            h1_close = float(h1_last["Close"])
+            h1_anchor_val = float(h1_last["EMA_ANCHOR"]) if pd.notna(h1_last["EMA_ANCHOR"]) else None
+
+            if direction == "SHORT":
+                if h1_rsi is not None and h1_rsi > cfg["h1_rsi_short_max"]:
+                    return "BLOCKED", direction, None, None, None, f"Filtro 1h contro-trend: RSI 1h a {h1_rsi:.1f} (> {cfg['h1_rsi_short_max']})"
+                if h1_close > h1_fast and h1_fast > h1_slow and (h1_rsi is None or h1_rsi > 55.0):
+                    return "BLOCKED", direction, None, None, None, "Filtro 1h contro-trend: struttura 1h rialzista"
+            else:
+                if h1_rsi is not None and h1_rsi < cfg["h1_rsi_long_min"]:
+                    return "BLOCKED", direction, None, None, None, f"Filtro 1h contro-trend: RSI 1h a {h1_rsi:.1f} (< {cfg['h1_rsi_long_min']})"
+                if h1_close < h1_fast and h1_fast < h1_slow and (h1_rsi is None or h1_rsi < 45.0):
+                    return "BLOCKED", direction, None, None, None, "Filtro 1h contro-trend: struttura 1h ribassista"
+
+    sl_m, tp_m, rr_m, reason_m = calc_mtf_atr_levels(direction, current_price, atr_val, df_closed, h1_anchor_val, cfg)
+    if sl_m is None or tp_m is None:
+        return "BLOCKED", direction, None, None, None, reason_m
+
+    return "SIGNAL", direction, sl_m, tp_m, rr_m, None
 
 
 def check_ma100_context(direction, tipo_segnale, current_price, atr_val, df_closed):
@@ -379,10 +594,27 @@ def run_mib_check():
                 else:
                     print(f"⛔ Segnale {candidate_signal} ({tipo_segnale}) SCARTATO: {reject_reason}")
 
+        # 3. SEGNALE AGGIUNTIVO MTF_15M_1H (se non è già uscito un segnale sopra)
+        if not signal:
+            mtf_status, mtf_dir, mtf_sl, mtf_tp, mtf_rr, mtf_reason = evaluate_mtf_15m_1h(
+                df_closed, current_price, rsi_val, atr_val, last_candle_dt, MTF_15M_1H_CONFIG
+            )
+            if mtf_status == "SIGNAL":
+                signal = mtf_dir
+                tipo_segnale = MTF_15M_1H_CONFIG["tipo_segnale"]
+                stop_loss = mtf_sl
+                take_profit = mtf_tp
+                rr_val = mtf_rr
+            elif mtf_status == "BLOCKED" and mtf_reason:
+                print(f"⚠️ {MTF_15M_1H_CONFIG['tipo_segnale']} ({mtf_dir}) BLOCCATO: {mtf_reason}")
+                if MTF_15M_1H_CONFIG.get("notify_blocked_telegram"):
+                    send_telegram(f"⚠️ *{MTF_15M_1H_CONFIG['tipo_segnale']}* ({mtf_dir}) bloccato: {mtf_reason}")
+
         last_sent_signal = get_last_state()
 
         if signal:
-            if signal != last_sent_signal or tipo_segnale == "CONTINUAZIONE (Pullback Pro)":
+            allow_repeat = tipo_segnale in ("CONTINUAZIONE (Pullback Pro)", MTF_15M_1H_CONFIG["tipo_segnale"])
+            if signal != last_sent_signal or allow_repeat:
                 emoji = "🟢" if signal == "LONG" else "🔴"
 
                 p_operativo = current_price + MIB_OFFSET
