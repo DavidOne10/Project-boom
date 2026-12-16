@@ -11,7 +11,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BO
 CHAT_ID = os.environ.get("CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
 TIMEZONE = pytz.timezone("Europe/Rome")
 STATE_FILE = "mib_state.json"
-MIB_OFFSET = +10  # Differenza fissa per Plus500 (da verificare all'apertura)
+MIB_OFFSET = +20  # Differenza fissa per Plus500 (da verificare all'apertura)
 
 # Parametri operativi e Money Management (15m)
 SPIKE_LOOKBACK = 3        # Ultime 3 candele chiuse (inclusa candela di segnale)
@@ -30,6 +30,12 @@ MA100_TEST_LOOKBACK = 4   # Barre precedenti per rilevare test/respinta su MA(10
 MAX_RSI_CONT_LONG = 66.0        # Tetto massimo RSI per continuazione LONG
 MIN_RSI_CONT_SHORT = 0.0        # 0.0 per non tagliare gli SHORT con RSI basso
 COOLDOWN_BARS_SAME_DIR = 2    # Candele a 15m di attesa prima di ripetere continuazione stessa dir.
+
+# Parametri identificativi setup 1K (60gg)
+ADX_PERIOD = 14
+MIN_ADX_1K = 22.0
+ATR_MA_PERIOD = 20
+MIN_ATR_RATIO20_1K = 1.05
 
 # ==============================================================================
 # CONFIGURAZIONE MODIFICABILE - SEGNALE MTF_15M_1H (TP SOLO SU ATR)
@@ -497,6 +503,20 @@ def run_mib_check():
         true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
         df_closed['ATR'] = true_range.rolling(window=14).mean()
 
+        # Indicatori setup 1K (ADX 14 e rapporto ATR14 / media ATR20)
+        up_move = df_closed['High'].diff()
+        down_move = -df_closed['Low'].diff()
+        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+
+        atr_w = true_range.ewm(alpha=1 / ADX_PERIOD, adjust=False).mean()
+        plus_di = 100.0 * pd.Series(plus_dm, index=df_closed.index).ewm(alpha=1 / ADX_PERIOD, adjust=False).mean() / atr_w.replace(0, np.nan)
+        minus_di = 100.0 * pd.Series(minus_dm, index=df_closed.index).ewm(alpha=1 / ADX_PERIOD, adjust=False).mean() / atr_w.replace(0, np.nan)
+        dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+
+        df_closed['ADX14'] = dx.ewm(alpha=1 / ADX_PERIOD, adjust=False).mean()
+        df_closed['ATR_RATIO20'] = df_closed['ATR'] / df_closed['ATR'].rolling(ATR_MA_PERIOD).mean().replace(0, np.nan)
+
         last = df_closed.iloc[-1]
         prev = df_closed.iloc[-2]
 
@@ -505,6 +525,8 @@ def run_mib_check():
         timestamp_candela = df_closed.index[-1].strftime('%H:%M - %d/%m/%Y')
         rsi_val = float(last['RSI'])
         atr_val = float(last['ATR'])
+        adx_val = float(last['ADX14']) if pd.notna(last['ADX14']) else 0.0
+        atr_ratio_val = float(last['ATR_RATIO20']) if pd.notna(last['ATR_RATIO20']) else 0.0
 
         ma100_info = "N/D"
         if pd.notna(last['MA_100']) and len(df_closed) > MA100_SLOPE_LOOKBACK and pd.notna(df_closed['MA_100'].iloc[-MA100_SLOPE_LOOKBACK]):
@@ -519,7 +541,7 @@ def run_mib_check():
         long_log = f"SL: {sl_l:.2f} | TP: {tp_l:.2f} (1:{rr_l:.2f})" if sl_l is not None else f"SCARTATO ({reason_l})"
         short_log = f"SL: {sl_s:.2f} | TP: {tp_s:.2f} (1:{rr_s:.2f})" if sl_s is not None else f"SCARTATO ({reason_s})"
 
-        print(f"📊 MIB Spot: {current_price:.2f} | EMA9: {last['EMA_9']:.2f} | EMA21: {last['EMA_21']:.2f} | MA100: {ma100_info} | RSI: {rsi_val:.1f} | ATR: {atr_val:.1f}")
+        print(f"📊 MIB Spot: {current_price:.2f} | EMA9: {last['EMA_9']:.2f} | EMA21: {last['EMA_21']:.2f} | MA100: {ma100_info} | RSI: {rsi_val:.1f} | ATR: {atr_val:.1f} | ADX14: {adx_val:.1f} | ATR20x: {atr_ratio_val:.2f}")
         print(f"🎯 Livelli in attesa -> LONG [{long_log}] | SHORT [{short_log}]")
 
         # --- ANALISI SEGNALI (Incrocio + Trend Following Avanzato con Pullback e Slope) ---
@@ -631,9 +653,21 @@ def run_mib_check():
                     limite_ingresso = (current_price - tolleranza) + MIB_OFFSET
                     regola_tolleranza = f"• **Min Ingresso Consentito**: `{limite_ingresso:.2f}`"
 
+                setup_1k_tags = []
+                if adx_val >= MIN_ADX_1K:
+                    setup_1k_tags.append("ADX>=22")
+                if atr_ratio_val >= MIN_ATR_RATIO20_1K:
+                    setup_1k_tags.append("ATR_EXP>=1.05x")
+
+                if setup_1k_tags:
+                    setup_badge = f"⭐ *Setup 1K*: `{' + '.join(setup_1k_tags)}`"
+                else:
+                    setup_badge = "ℹ️ *Setup 1K*: `BASE`"
+
                 message = (
                     f"🚨 *SEGNALE MINIFIB / MIB (15m)*\n"
-                    f"• Tipo: *{tipo_segnale}*\n\n"
+                    f"• Tipo: *{tipo_segnale}*\n"
+                    f"• {setup_badge}\n\n"
                     f"• Direzione: {emoji} *{signal}*\n"
                     f"• **Trigger (Ingresso)**: `{p_operativo:.2f}`\n"
                     f"{regola_tolleranza}\n"
@@ -644,6 +678,7 @@ def run_mib_check():
                     f"• EMA 9/21: `{last['EMA_9']:.2f}` / `{last['EMA_21']:.2f}`\n"
                     f"• MA 100: `{ma100_info}`\n"
                     f"• RSI: `{rsi_val:.1f}` | ATR: `{atr_val:.1f} pt`\n"
+                    f"• ADX(14): `{adx_val:.1f}` | ATR/MA20: `{atr_ratio_val:.2f}x`\n"
                     f"• Range Ieri (Daily): `{y_range:.1f} pt`\n"
                     f"• Orario candela: `{timestamp_candela}`"
                 )
