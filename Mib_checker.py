@@ -11,7 +11,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BO
 CHAT_ID = os.environ.get("CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
 TIMEZONE = pytz.timezone("Europe/Rome")
 STATE_FILE = "mib_state.json"
-MIB_OFFSET = +10  # Differenza fissa per Plus500
+MIB_OFFSET = +10  # Differenza fissa per Plus500 (da verificare all'apertura)
 
 # Parametri operativi e Money Management (15m)
 SPIKE_LOOKBACK = 3        # Ultime 3 candele chiuse (inclusa candela di segnale)
@@ -28,7 +28,7 @@ MA100_TEST_LOOKBACK = 4   # Barre precedenti per rilevare test/respinta su MA(10
 
 # Parametri anti-eccesso e anti-doppio segnale sulle CONTINUAZIONI
 MAX_RSI_CONT_LONG = 66.0        # Tetto massimo RSI per continuazione LONG
-MIN_RSI_CONT_SHORT = 34.0       # Soglia minima RSI per continuazione SHORT
+MIN_RSI_CONT_SHORT = 0.0        # 0.0 per non tagliare gli SHORT con RSI basso
 COOLDOWN_BARS_SAME_DIR = 2    # Candele a 15m di attesa prima di ripetere continuazione stessa dir.
 
 # ==============================================================================
