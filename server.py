@@ -35,7 +35,7 @@ def precision_loop():
     while True:
         now = datetime.now()
         base_minute = (now.minute // 15) * 15
-        target_time = now.replace(minute=base_minute, second=10, microsecond=0)
+        target_time = now.replace(minute=base_minute, second=18, microsecond=0)
 
         if target_time <= now:
             target_time += timedelta(minutes=15)
