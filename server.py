@@ -17,13 +17,11 @@ def run_flask():
 
 def execute_scans():
     print(f"\n⏰ [{datetime.now().strftime('%H:%M:%S')}] Avvio scansioni automatiche...", flush=True)
-    # 1. Scansione Europa (CAC 40 via Euronext)
-    os.system("python cac40_checker.py")
-    # 2. Scansione USA (SPY, GLD, USO via Alpaca)
+    
+    # 1. Scansione USA (SPY, GLD, USO via Alpaca)
     os.system("python checker.py")
-    # 3. Scansione DAX 3x (Strategia Settimanale)
-    os.system("python dax_checker.py")
-    # 4. Scansione FTSE MIB / Minifib (15m + Daily)
+    
+    # 2. Scansione FTSE MIB / Minifib (15m + Daily)
     os.system("python Mib_checker.py")
 
 
