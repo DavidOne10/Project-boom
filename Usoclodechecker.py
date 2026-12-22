@@ -14,7 +14,6 @@ import requests
 SYMBOL = "USO"
 NY = ZoneInfo("America/New_York")
 CACHE_FILE = "sent_alerts.json"
-DIST_THRESHOLD = 1.50
 BAR = timedelta(minutes=15)
 MAX_DELAY = timedelta(minutes=14)  # scarta segnali più vecchi di così
 # Giornate con chiusura alle 13:00: aggiorna l'elenco ogni anno
@@ -118,17 +117,11 @@ def find_signal(df, now):
     else:
         return None
 
-    # Stesse regole di prima: il messaggio mostra direttamente cosa fare
-    opposite = "SHORT" if direction == "LONG" else "LONG"
-    stretched = abs(c - sma50) >= DIST_THRESHOLD
-    extreme = rsi > 70 if direction == "LONG" else rsi < 30
+    # Si invia solo il FOLLOW: REVERSE e neutri non hanno retto al backtest
     aligned = c > sma50 > ema200 if direction == "LONG" else c < sma50 < ema200
-    if extreme and stretched:
-        action = f"*ENTRA {opposite}* (REVERSE contro la rottura)"
-    elif 40 <= rsi <= 60 and aligned:
-        action = f"*ENTRA {direction}* (FOLLOW)"
-    else:
-        action = "*NESSUN INGRESSO* (neutro)"
+    if not (40 <= rsi <= 60 and aligned):
+        return None
+    action = f"*ENTRA {direction}* (FOLLOW)"
 
     close_time = today.index[-1] + BAR
     message = (
