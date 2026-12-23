@@ -24,8 +24,8 @@ def execute_scans():
     # 2. Scansione FTSE MIB / Minifib (15m + Daily)
     os.system("python Mib_checker.py")
 
-    # 3. Scansione FTSE MIB / Minifib (15m + Daily)
-    os.system("python Mib_checker.py")
+    # 3. Scansione USO / WTI
+    os.system("python Usoclodechecker.py")
 
 
 def precision_loop():
