@@ -1,12 +1,12 @@
-"""USO CHECKER - rottura MM40 a 15m col trend orario, RSI(20) e livelli statici.
+"""WTI CLODE TEST - rottura MM40 a 15m col trend orario, RSI(20) e livelli statici.
 I prezzi sono convertiti in valori WTI. Avvisi su Telegram.
-  python usoclodechecker.py          controllo (ogni 15 minuti)
-  python usoclodechecker.py --test   prova Telegram
+  python usoclodechecker_mm.py          controllo (ogni 15 minuti)
+  python usoclodechecker_mm.py --test   prova Telegram
 """
 import json
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -29,6 +29,8 @@ WING = 3
 MIN_TOUCHES = 3
 ZONE = 1.0
 BAR = pd.Timedelta("15min")
+# finestra dei segnali: orario italiano di chiusura della candela
+WINDOW_START, WINDOW_END = time(15, 45), time(18, 30)
 
 
 def log(text):
@@ -136,8 +138,8 @@ def find_levels(df):
 def evaluate(df):
     """Valuta l'ultima candela. Ritorna (segnale, motivo)."""
     bar, prev = df.iloc[-1], df.iloc[-2]
-    if not 8 <= (df.index[-1] + BAR).hour < 21:
-        return None, "fuori dall'orario dei segnali"
+    if not WINDOW_START <= (df.index[-1] + BAR).time() <= WINDOW_END:
+        return None, "fuori dalla finestra 15:45-18:30"
     c = bar["close"]
     if c > bar["ma40"] and prev["close"] <= prev["ma40"]:
         sign = 1
@@ -172,7 +174,7 @@ def build_message(s, closed_at, ratio):
     target = s["entry"] + s["sign"] * s["reward"]
     kind = "sul livello" if s["level"] is not None else "1,25R"
     arrow = "📈" if s["sign"] == 1 else "📉"
-    return (f"🔔 AVVISO DA VALUTARE: WTI {s['side']} {arrow} (da USO)\n"
+    return (f"🧪 WTI CLODE TEST: {s['side']} {arrow} (da USO)\n"
             f"🕒 Candela chiusa alle {closed_at:%H:%M}\n"
             f"📌 Ingresso circa {s['entry']:.2f}\n"
             f"🛑 Stop {s['stop']:.2f} ({s['risk']:.2f} $)\n"
@@ -184,7 +186,7 @@ def build_message(s, closed_at, ratio):
 # --- 6. SCANSIONE ---
 def check_uso():
     now = pd.Timestamp.now(tz=TZ)
-    log(f"\n🛢️ [{now:%d/%m %H:%M} ora italiana] Avvio scansione USO 15m...")
+    log(f"\n🧪 [{now:%d/%m %H:%M} ora italiana] WTI CLODE TEST - scansione USO 15m...")
     if now.weekday() >= 5:
         log("🌙 Weekend: mercato chiuso. Scansione saltata.")
         return
@@ -236,7 +238,7 @@ def check_uso():
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        sys.exit(0 if send_telegram("🧪 TEST USO CHECKER — TELEGRAM OPERATIVO") else 1)
+        sys.exit(0 if send_telegram("🧪 WTI CLODE TEST — TELEGRAM OPERATIVO") else 1)
     try:
         check_uso()
     except Exception as e:
